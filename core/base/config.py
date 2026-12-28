@@ -119,6 +119,11 @@ class JMConfigManager:
         return self.plugin_config.get("forward_enabled", False)
 
     @property
+    def llm_tools_enabled(self) -> bool:
+        """是否启用 LLM 自然语言工具"""
+        return self.plugin_config.get("llm_tools_enabled", False)
+
+    @property
     def cover_recall_enabled(self) -> bool:
         """是否启用封面消息自动撤回"""
         return self.plugin_config.get("cover_recall_enabled", False)

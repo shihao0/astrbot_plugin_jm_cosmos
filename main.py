@@ -85,6 +85,9 @@ class JMCosmosPlugin(Star):
             self.data_dir / "subscriptions.db"
         )
 
+        # LLM 下载工具并发锁（防止 LLM 超时重试导致重复下载）
+        self._llm_download_locks: set[str] = set()
+
         # 调试模式
         self.debug_mode = self.config_manager.debug_mode
         if self.debug_mode:
@@ -1370,6 +1373,320 @@ class JMCosmosPlugin(Star):
             await self.context.send_message(umo, MessageChain([Comp.Plain(text)]))
         except Exception as e:
             logger.warning(f"发送订阅更新通知失败: {e}")
+
+    # ==================== LLM 自然语言工具 ====================
+
+    def _check_llm_tools_enabled(self) -> str | None:
+        """LLM 工具未开启时返回提示文本，已开启返回 None。"""
+        if not self.config_manager.llm_tools_enabled:
+            return "JM 漫画插件的 LLM 自然语言工具未开启，请在插件配置中打开「启用 LLM 自然语言工具」。"
+        return None
+
+    @filter.llm_tool(name="jm_download_album")
+    async def jm_llm_download_album(
+        self, event: AstrMessageEvent, album_id: str, chapter_index: int = 0
+    ):
+        """下载禁漫天堂的漫画本子或其中某一章节，并将打包文件发送到当前会话。
+
+        当用户要求下载某本漫画、给出本子 ID 或章节，或说「帮我下 XXX」时使用此工具。
+        如果用户只给了标题，请先用 jm_search_albums 搜索出数字 ID 再调用本工具。
+        本工具已经直接向用户发送了结果消息，调用后不要重复复述结果。
+
+        Args:
+            album_id(string): 漫画本子的纯数字 ID，例如 "1494122"
+            chapter_index(number): 章节序号，从 1 开始；0 或省略表示下载整本
+        """
+        disabled = self._check_llm_tools_enabled()
+        if disabled:
+            yield event.plain_result(disabled)
+            return
+
+        has_perm, error_msg = self._check_permission(event)
+        if not has_perm:
+            yield event.plain_result(error_msg)
+            return
+
+        aid = str(album_id or "").strip()
+        if not aid.isdigit():
+            yield event.plain_result("❌ 无效的本子 ID，必须是纯数字。")
+            return
+        try:
+            idx = max(0, int(chapter_index or 0))
+        except (ValueError, TypeError):
+            idx = 0
+
+        lock_key = f"{event.get_sender_id()}:{aid}:{idx}"
+        if lock_key in self._llm_download_locks:
+            yield event.plain_result("⏳ 该本子正在下载中，请勿重复触发。")
+            return
+        self._llm_download_locks.add(lock_key)
+
+        ok, deny_msg, quota_reserved = self._reserve_quota(event)
+        if not ok:
+            self._llm_download_locks.discard(lock_key)
+            yield event.plain_result(deny_msg)
+            return
+
+        download_succeeded = False
+        try:
+            # 封面预览
+            if self.config_manager.send_cover_preview:
+                try:
+                    detail = await self.browser.get_album_detail(aid)
+                except Exception as preview_err:
+                    logger.debug(f"LLM 下载封面预览详情失败，跳过预览: {preview_err}")
+                    detail = None
+                if detail:
+                    from astrbot.api.event import MessageChain
+
+                    cover_dir = self.config_manager.download_dir / "covers"
+                    cover_path = await self.browser.get_album_cover(aid, cover_dir)
+                    if cover_path and cover_path.exists():
+                        cover_chain = MessageChain(
+                            [
+                                Comp.Image(file=str(cover_path)),
+                                Comp.Plain(MessageFormatter.format_album_info(detail)),
+                            ]
+                        )
+                        cover_chain = maybe_wrap_forward(
+                            event, cover_chain, self.config_manager
+                        )
+                        if self.config_manager.cover_recall_enabled:
+                            await send_with_recall(
+                                event,
+                                cover_chain,
+                                self.config_manager.auto_recall_delay,
+                            )
+                        else:
+                            yield event.chain_result(cover_chain.chain)
+                    else:
+                        yield event.chain_result(
+                            maybe_wrap_forward(
+                                event,
+                                [Comp.Plain(MessageFormatter.format_album_info(detail))],
+                                self.config_manager,
+                            ).chain
+                        )
+
+            if idx > 0:
+                chapter_info = await self.browser.get_photo_id_by_index(aid, idx)
+                if chapter_info is None:
+                    yield event.plain_result(f"❌ 第 {idx} 章节不存在，请检查章节序号")
+                    return
+                photo_id, _, _ = chapter_info
+                result = await self.download_manager.download_photo(
+                    photo_id, self._make_progress_callback(event)
+                )
+            else:
+                result = await self.download_manager.download_album(
+                    aid, self._make_progress_callback(event)
+                )
+
+            if not result.success:
+                yield event.plain_result(
+                    MessageFormatter.format_error(
+                        "download_failed", result.error_message
+                    )
+                )
+                return
+
+            download_succeeded = True
+            output_name = generate_album_filename(
+                album_id=aid,
+                chapter_idx=idx if idx > 0 else None,
+                password=self.config_manager.pack_password,
+                show_password=self.config_manager.filename_show_password,
+                title=result.title,
+            )
+            packer = JMPacker(
+                pack_format=self.config_manager.pack_format,
+                password=self.config_manager.pack_password,
+            )
+            pack_result = packer.pack(
+                source_dir=result.save_path,
+                output_name=output_name,
+            )
+            async for msg in self._emit_packed_file(event, result, pack_result):
+                yield msg
+
+        except Exception as e:
+            logger.error(f"LLM 下载失败: {e}")
+            if self.debug_mode:
+                import traceback
+
+                logger.error(traceback.format_exc())
+            etype, emsg = classify_exception(e)
+            yield event.plain_result(MessageFormatter.format_error(etype, emsg))
+        finally:
+            if not download_succeeded:
+                self._refund_quota(event, quota_reserved)
+            self._llm_download_locks.discard(lock_key)
+
+    @filter.llm_tool(name="jm_search_albums")
+    async def jm_llm_search_albums(
+        self,
+        event: AstrMessageEvent,
+        keyword: str,
+        page: int = 1,
+        search_type: str = "site",
+    ):
+        """搜索禁漫天堂的漫画，返回匹配本子的标题与数字 ID。
+
+        当用户想找某类漫画、某个作者/标签的作品，或询问「有没有 XXX」时使用此工具。
+        本工具已经直接向用户发送了搜索结果，调用后不要重复复述列表。
+
+        Args:
+            keyword(string): 搜索关键词
+            page(number): 页码，从 1 开始，默认 1
+            search_type(string): 搜索类型，可选 site(综合)、tag(标签)、author(作者)、actor(角色)、work(作品)
+        """
+        disabled = self._check_llm_tools_enabled()
+        if disabled:
+            yield event.plain_result(disabled)
+            return
+        has_perm, error_msg = self._check_permission(event)
+        if not has_perm:
+            yield event.plain_result(error_msg)
+            return
+
+        raw_query = str(keyword or "").strip()
+        mode = str(search_type or "site").strip().lower()
+        if mode not in ("site", "tag", "author", "actor", "work"):
+            mode = "site"
+        for prefix in ("tag", "author", "actor", "work"):
+            if raw_query.lower().startswith(f"{prefix}:"):
+                mode = prefix
+                raw_query = raw_query[len(prefix) + 1 :].strip()
+                break
+        if not raw_query:
+            yield event.plain_result("❌ 搜索关键词不能为空")
+            return
+        try:
+            page = max(1, int(page or 1))
+        except (ValueError, TypeError):
+            page = 1
+
+        try:
+            from .core.constants import SEARCH_MODE_NAMES
+
+            results = await self.browser.search_albums(raw_query, page, mode)
+            results = results[: self.config_manager.search_page_size]
+            full_query = f"{mode}:{raw_query}" if mode != "site" else raw_query
+            yield event.plain_result(
+                MessageFormatter.format_search_results(results, full_query, page)
+            )
+        except Exception as e:
+            logger.error(f"LLM 搜索失败: {e}")
+            etype, emsg = classify_exception(e)
+            yield event.plain_result(MessageFormatter.format_error(etype, emsg))
+
+    @filter.llm_tool(name="jm_get_album_info")
+    async def jm_llm_get_album_info(self, event: AstrMessageEvent, album_id: str):
+        """查看某本漫画的详情信息（标题、作者、标签、章节数、封面等）。
+
+        当用户询问某本漫画是什么、有哪些信息，或想先看封面再决定是否下载时使用此工具。
+        本工具已经直接向用户发送了详情消息，调用后不要重复复述。
+
+        Args:
+            album_id(string): 漫画本子的纯数字 ID，例如 "1494122"
+        """
+        disabled = self._check_llm_tools_enabled()
+        if disabled:
+            yield event.plain_result(disabled)
+            return
+        has_perm, error_msg = self._check_permission(event)
+        if not has_perm:
+            yield event.plain_result(error_msg)
+            return
+
+        aid = str(album_id or "").strip()
+        if not aid.isdigit():
+            yield event.plain_result("❌ 无效的本子 ID，必须是纯数字。")
+            return
+
+        try:
+            from astrbot.api.event import MessageChain
+
+            detail = await self.browser.get_album_detail(aid)
+            if not detail:
+                yield event.plain_result(MessageFormatter.format_error("not_found"))
+                return
+            info_chain = [Comp.Plain(MessageFormatter.format_album_info(detail))]
+            if self.config_manager.send_cover_preview:
+                cover_dir = self.config_manager.download_dir / "covers"
+                cover_path = await self.browser.get_album_cover(aid, cover_dir)
+                if cover_path and cover_path.exists():
+                    info_chain.insert(0, Comp.Image(file=str(cover_path)))
+            chain = maybe_wrap_forward(
+                event, MessageChain(info_chain), self.config_manager
+            )
+            if self.config_manager.cover_recall_enabled:
+                await send_with_recall(
+                    event, chain, self.config_manager.auto_recall_delay
+                )
+            else:
+                yield event.chain_result(chain.chain)
+        except Exception as e:
+            logger.error(f"LLM 获取详情失败: {e}")
+            etype, emsg = classify_exception(e)
+            yield event.plain_result(MessageFormatter.format_error(etype, emsg))
+
+    @filter.llm_tool(name="jm_get_ranking")
+    async def jm_llm_get_ranking(
+        self,
+        event: AstrMessageEvent,
+        ranking_type: str = "week",
+        category: str = "all",
+        page: int = 1,
+    ):
+        """查看禁漫天堂的排行榜（日榜/周榜/月榜）。
+
+        当用户问「今天排行榜」「本周热门」「月榜前几」等时使用此工具。
+        本工具已经直接向用户发送了榜单消息，调用后不要重复复述列表。
+
+        Args:
+            ranking_type(string): 榜单类型，可选 day(日榜)、week(周榜)、month(月榜)
+            category(string): 分类，默认 all(全站)
+            page(number): 页码，从 1 开始，默认 1
+        """
+        disabled = self._check_llm_tools_enabled()
+        if disabled:
+            yield event.plain_result(disabled)
+            return
+        has_perm, error_msg = self._check_permission(event)
+        if not has_perm:
+            yield event.plain_result(error_msg)
+            return
+
+        from .core.browser import JMBrowser
+
+        rtype = str(ranking_type or "week").strip().lower()
+        if rtype not in ("day", "week", "month"):
+            yield event.plain_result("❌ 榜单类型只能是 day、week 或 month")
+            return
+        cat = str(category or "all").strip().lower()
+        if cat not in JMBrowser.get_category_list():
+            cat = "all"
+        try:
+            page = max(1, int(page or 1))
+        except (ValueError, TypeError):
+            page = 1
+
+        try:
+            if rtype == "day":
+                results = await self.browser.get_day_ranking(page, cat)
+            elif rtype == "week":
+                results = await self.browser.get_week_ranking(page, cat)
+            else:
+                results = await self.browser.get_month_ranking(page, cat)
+            results = results[: self.config_manager.search_page_size]
+            yield event.plain_result(
+                MessageFormatter.format_ranking_results(results, rtype, page, cat)
+            )
+        except Exception as e:
+            logger.error(f"LLM 获取排行榜失败: {e}")
+            etype, emsg = classify_exception(e)
+            yield event.plain_result(MessageFormatter.format_error(etype, emsg))
 
     async def terminate(self) -> None:
         """插件卸载时取消后台任务"""

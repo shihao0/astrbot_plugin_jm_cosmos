@@ -107,7 +107,13 @@
   "forward_enabled": {
     "type": "bool",
     "description": "合并转发消息",
-    "hint": "开启后，下载结果（提示+文件）、封面+信息、详情消息将以 QQ 合并转发形式发送（仅支持 QQ/NapCat 平台）",
+    "hint": "开启后，封面+信息与详情消息将以 QQ 合并转发形式发送（仅支持 QQ/NapCat 平台）；下载结果文件始终独立发送",
+    "default": false
+  },
+  "llm_tools_enabled": {
+    "type": "bool",
+    "description": "启用 LLM 自然语言工具",
+    "hint": "开启后向 AstrBot 的 LLM 注册下载/搜索/详情/排行榜工具，可用自然语言直接驱动插件；需在 AstrBot 面板开启工具调用，且 LLM 支持 function calling",
     "default": false
   },
   "cover_recall_enabled": {
