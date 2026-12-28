@@ -1506,8 +1506,34 @@ class JMCosmosPlugin(Star):
                 source_dir=result.save_path,
                 output_name=output_name,
             )
-            async for msg in self._emit_packed_file(event, result, pack_result):
-                yield msg
+            # LLM 工具路径下，AstrBot 会在 yield 返回后才真正序列化并发送消息，
+            # 因此必须同步 await 发送完成，再执行 auto_delete_after_send 清理，
+            # 否则打包文件已被删除，会导致 NeroNet 报
+            # "file segment requires file_id or file/url"。
+            if (
+                pack_result.success
+                and pack_result.output_path
+                and pack_result.format != "none"
+            ):
+                from astrbot.api.event import MessageChain
+
+                file_chain = MessageChain(
+                    [
+                        Comp.File(
+                            name=pack_result.output_path.name,
+                            file=str(pack_result.output_path),
+                        )
+                    ]
+                )
+                if self.config_manager.auto_recall_enabled:
+                    await send_with_recall(
+                        event, file_chain, self.config_manager.auto_recall_delay
+                    )
+                else:
+                    await event.send(file_chain)
+                if self.config_manager.auto_delete_after_send:
+                    JMPacker.cleanup(result.save_path)
+                    JMPacker.cleanup(pack_result.output_path)
 
         except Exception as e:
             logger.error(f"LLM 下载失败: {e}")
