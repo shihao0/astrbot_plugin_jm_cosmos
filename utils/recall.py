@@ -71,19 +71,89 @@ def _get_text_only_chain(message_chain: MessageChain) -> MessageChain | None:
     Returns:
         纯文字消息链，如果没有文字返回 None
     """
-    text_components = []
+    text_components = _strip_images(message_chain.chain)
+    if text_components:
+        return MessageChain(text_components)
+    return None
 
-    for comp in message_chain.chain:
-        # 跳过图片
+
+def _strip_images(components) -> list:
+    """递归移除组件中的图片（包括合并转发节点内部）"""
+    result = []
+    for comp in components:
         if isinstance(comp, Comp.Image):
             continue
         if isinstance(comp, dict) and comp.get("type") == "image":
             continue
-        text_components.append(comp)
+        if isinstance(comp, Comp.Node):
+            sub = _strip_images(comp.content)
+            if sub:
+                result.append(Comp.Node(content=sub, uin=comp.uin, name=comp.name))
+            continue
+        if isinstance(comp, Comp.Nodes):
+            sub_nodes = []
+            for node in comp.nodes:
+                sub = _strip_images(node.content)
+                if sub:
+                    sub_nodes.append(
+                        Comp.Node(content=sub, uin=node.uin, name=node.name)
+                    )
+            if sub_nodes:
+                result.append(Comp.Nodes(sub_nodes))
+            continue
+        result.append(comp)
+    return result
 
-    if text_components:
-        return MessageChain(text_components)
-    return None
+
+def _compress_components(components) -> tuple[list, list[str], bool]:
+    """递归压缩组件中的图片（包括合并转发节点内部）"""
+    new_components = []
+    temp_files: list[str] = []
+    changed = False
+    for comp in components:
+        if isinstance(comp, Comp.Image):
+            image_path = getattr(comp, "file", None) or getattr(comp, "path", None)
+            if image_path and not str(image_path).startswith(
+                ("http://", "https://", "base64://")
+            ):
+                compressed_path = _compress_image(str(image_path))
+                if compressed_path:
+                    new_components.append(Comp.Image(file=compressed_path))
+                    temp_files.append(compressed_path)
+                    changed = True
+                    continue
+            new_components.append(comp)
+        elif isinstance(comp, Comp.Node):
+            sub, sub_temp, sub_changed = _compress_components(comp.content)
+            temp_files.extend(sub_temp)
+            if sub_changed:
+                new_components.append(
+                    Comp.Node(content=sub, uin=comp.uin, name=comp.name)
+                )
+                changed = True
+            else:
+                new_components.append(comp)
+        elif isinstance(comp, Comp.Nodes):
+            sub_nodes = []
+            sub_changed_any = False
+            for node in comp.nodes:
+                sub, sub_temp, sub_changed = _compress_components(node.content)
+                temp_files.extend(sub_temp)
+                if sub_changed:
+                    sub_nodes.append(
+                        Comp.Node(content=sub, uin=node.uin, name=node.name)
+                    )
+                    sub_changed_any = True
+                else:
+                    sub_nodes.append(node)
+            if sub_changed_any:
+                new_components.append(Comp.Nodes(sub_nodes))
+                changed = True
+            else:
+                new_components.append(comp)
+        else:
+            new_components.append(comp)
+    return new_components, temp_files, changed
 
 
 def _get_compressed_message_chain(
@@ -96,26 +166,7 @@ def _get_compressed_message_chain(
         (压缩后的消息链, 需要清理的临时文件列表)
         如果没有图片或压缩失败返回 (None, [])
     """
-    new_chain = []
-    has_compressed = False
-    temp_files = []
-
-    for comp in message_chain.chain:
-        if isinstance(comp, Comp.Image):
-            # 获取图片路径
-            image_path = getattr(comp, "file", None) or getattr(comp, "path", None)
-            if image_path and not str(image_path).startswith(
-                ("http://", "https://", "base64://")
-            ):
-                compressed_path = _compress_image(str(image_path))
-                if compressed_path:
-                    new_chain.append(Comp.Image(file=compressed_path))
-                    temp_files.append(compressed_path)
-                    has_compressed = True
-                    continue
-
-        new_chain.append(comp)
-
+    new_chain, temp_files, has_compressed = _compress_components(message_chain.chain)
     if has_compressed:
         return MessageChain(new_chain), temp_files
     return None, []
@@ -182,14 +233,72 @@ async def send_with_recall(
 
     async def do_send(chain: MessageChain) -> dict | None:
         """执行发送并返回结果"""
-        messages = await AiocqhttpMessageEvent._parse_onebot_json(chain)
-        if not messages:
-            return None
+        segments = list(chain.chain)
+        has_forward = any(
+            isinstance(seg, (Comp.Node, Comp.Nodes)) for seg in segments
+        )
+        if not has_forward:
+            messages = await AiocqhttpMessageEvent._parse_onebot_json(chain)
+            if not messages:
+                return None
 
-        if is_group:
-            return await bot.send_group_msg(group_id=session_id, message=messages)
-        else:
-            return await bot.send_private_msg(user_id=session_id, message=messages)
+            if is_group:
+                return await bot.send_group_msg(group_id=session_id, message=messages)
+            else:
+                return await bot.send_private_msg(user_id=session_id, message=messages)
+
+        # 合并转发消息需走 send_group_forward_msg / send_private_forward_msg，
+        # 且不能与普通消息混在同一个请求里。
+        result = None
+        pending = []
+
+        async def flush_pending() -> None:
+            nonlocal result
+            if not pending:
+                return
+            messages = await AiocqhttpMessageEvent._parse_onebot_json(
+                MessageChain(pending)
+            )
+            pending.clear()
+            if not messages:
+                return
+            if is_group:
+                result = await bot.send_group_msg(
+                    group_id=session_id, message=messages
+                )
+            else:
+                result = await bot.send_private_msg(
+                    user_id=session_id, message=messages
+                )
+
+        self_id = ""
+        try:
+            self_id = str(event.get_self_id() or "")
+        except Exception:
+            self_id = ""
+
+        for seg in segments:
+            if isinstance(seg, Comp.Node):
+                seg = Comp.Nodes([seg])
+            if isinstance(seg, Comp.Nodes):
+                await flush_pending()
+                payload = await seg.to_dict()
+                if is_group:
+                    payload["group_id"] = session_id
+                else:
+                    payload["user_id"] = session_id
+                if self_id:
+                    payload["self_id"] = self_id
+                action = (
+                    "send_group_forward_msg"
+                    if is_group
+                    else "send_private_forward_msg"
+                )
+                result = await bot.call_action(action, **payload)
+            else:
+                pending.append(seg)
+        await flush_pending()
+        return result
 
     try:
         # 第一次尝试发送

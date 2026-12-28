@@ -110,6 +110,19 @@ class TestGroupPermissions:
         assert "group2" in enabled_groups
 
 
+class TestRecallSettings:
+    """自动撤回配置测试"""
+
+    def test_result_msg_recall_defaults_to_false(self, config_manager):
+        assert config_manager.result_msg_recall_enabled is False
+
+    def test_result_msg_recall_reads_config(self, data_dir):
+        from core.base import JMConfigManager
+
+        cfg = JMConfigManager({"result_msg_recall_enabled": True}, data_dir)
+        assert cfg.result_msg_recall_enabled is True
+
+
 class TestCredentials:
     """凭据管理测试"""
 

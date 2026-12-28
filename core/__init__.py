@@ -12,6 +12,7 @@ from .errors import classify_exception
 from .jmcomic_loader import is_jmcomic_available
 from .packer import JMPacker
 from .quota import DownloadQuotaManager
+from .ranking_push import RankingPushManager
 from .subscribe import SubscriptionManager
 
 # 集中管理 jmcomic 库的可用性检查
@@ -27,6 +28,7 @@ __all__ = [
     "JMDownloadManager",
     "DownloadResult",
     "JMPacker",
+    "RankingPushManager",
     "SubscriptionManager",
     "classify_exception",
 ]

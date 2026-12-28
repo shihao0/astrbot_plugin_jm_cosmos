@@ -114,6 +114,11 @@ class JMConfigManager:
         return self.plugin_config.get("show_download_progress", True)
 
     @property
+    def forward_enabled(self) -> bool:
+        """是否启用合并转发（仅 aiocqhttp 平台生效）"""
+        return self.plugin_config.get("forward_enabled", False)
+
+    @property
     def cover_recall_enabled(self) -> bool:
         """是否启用封面消息自动撤回"""
         return self.plugin_config.get("cover_recall_enabled", False)
@@ -163,6 +168,11 @@ class JMConfigManager:
         return self.plugin_config.get("auto_recall_enabled", False)
 
     @property
+    def result_msg_recall_enabled(self) -> bool:
+        """是否自动撤回“下载完成”提示消息（独立于文件消息撤回）"""
+        return self.plugin_config.get("result_msg_recall_enabled", False)
+
+    @property
     def auto_recall_delay(self) -> int:
         """自动撤回延迟（秒）"""
         return self.plugin_config.get("auto_recall_delay", 60)
@@ -176,6 +186,42 @@ class JMConfigManager:
     def subscribe_check_interval(self) -> int:
         """订阅更新检查间隔（秒），0 表示关闭后台检查"""
         return self.plugin_config.get("subscribe_check_interval", 3600)
+
+    @property
+    def ranking_push_groups(self) -> set:
+        """排行榜推送目标群号，空集合表示推送给所有已知群"""
+        groups_str = self.plugin_config.get("ranking_push_groups", "")
+        return {g.strip() for g in groups_str.split(",") if g.strip()}
+
+    @property
+    def ranking_push_day_enabled(self) -> bool:
+        """是否启用每日排行榜定时推送"""
+        return self.plugin_config.get("ranking_push_day_enabled", True)
+
+    @property
+    def ranking_push_week_enabled(self) -> bool:
+        """是否启用每周排行榜定时推送"""
+        return self.plugin_config.get("ranking_push_week_enabled", True)
+
+    @property
+    def ranking_push_month_enabled(self) -> bool:
+        """是否启用每月排行榜定时推送"""
+        return self.plugin_config.get("ranking_push_month_enabled", True)
+
+    @property
+    def ranking_push_hour(self) -> int:
+        """排行榜定时推送的小时（北京时间 0-23）"""
+        return self.plugin_config.get("ranking_push_hour", 20)
+
+    @property
+    def ranking_push_count(self) -> int:
+        """排行榜定时推送的Top条数"""
+        return self.plugin_config.get("ranking_push_count", 10)
+
+    @property
+    def ranking_push_category(self) -> str:
+        """排行榜定时推送的分类（all/doujin/hanman/...）"""
+        return self.plugin_config.get("ranking_push_category", "all") or "all"
 
     @property
     def cookies_file(self) -> Path:

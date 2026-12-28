@@ -19,10 +19,16 @@ from .core import (
     JMConfigManager,
     JMDownloadManager,
     JMPacker,
+    RankingPushManager,
     SubscriptionManager,
     classify_exception,
 )
-from .utils import MessageFormatter, generate_album_filename, send_with_recall
+from .utils import (
+    MessageFormatter,
+    generate_album_filename,
+    maybe_wrap_forward,
+    send_with_recall,
+)
 
 # 插件名称常量
 PLUGIN_NAME = "jm_cosmos2"
@@ -95,6 +101,23 @@ class JMCosmosPlugin(Star):
         else:
             logger.info("订阅后台检查已关闭 (subscribe_check_interval=0)")
 
+        # 初始化排行榜定时推送管理器（依赖注入，模块本身不导入 astrbot/jmcomic）
+        self.ranking_push = RankingPushManager(
+            config_manager=self.config_manager,
+            get_ranking=self._get_ranking_for_push,
+            send_text=self._send_push_text,
+            format_results=MessageFormatter.format_ranking_results,
+            state_path=self.data_dir / "ranking_push_state.json",
+            logger=logger,
+        )
+        self._ranking_push_task = None
+        if self.ranking_push.any_enabled():
+            self._ranking_push_task = self.ranking_push.start()
+            if self._ranking_push_task is None:
+                logger.warning("无法启动排行榜定时推送后台任务")
+        else:
+            logger.info("排行榜定时推送已关闭（三个开关均为 false）")
+
         logger.info("JM-Cosmos II 插件初始化完成")
 
     def _enable_jmcomic_debug_dump(self) -> None:
@@ -130,6 +153,16 @@ class JMCosmosPlugin(Star):
         """
         user_id = event.get_sender_id()
         group_id = event.get_group_id()
+
+        # 学习群会话：记录群号到会话标识的映射，供排行榜定时推送定位目标。
+        # 放在权限检查之前，确保群里任何一次调用都能让插件“认识”该群。
+        if group_id:
+            try:
+                self.ranking_push.remember_group(
+                    group_id, event.unified_msg_origin
+                )
+            except Exception as e:
+                logger.debug(f"记录群会话用于排行榜推送失败（忽略）: {e}")
 
         # 检查管理员权限
         if not self.config_manager.is_admin(user_id):
@@ -235,9 +268,6 @@ class JMCosmosPlugin(Star):
 
         download_succeeded = False
         try:
-            # 发送开始下载提示
-            yield event.plain_result(f"⏳ 开始下载本子 {album_id}，请稍候...")
-
             # 如果配置了发送封面预览，获取详情和封面（预览失败不应中断下载）
             if self.config_manager.send_cover_preview:
                 try:
@@ -260,6 +290,9 @@ class JMCosmosPlugin(Star):
                                 Comp.Plain(MessageFormatter.format_album_info(detail)),
                             ]
                         )
+                        cover_chain = maybe_wrap_forward(
+                            event, cover_chain, self.config_manager
+                        )
 
                         # 根据配置决定是否对封面消息自动撤回
                         if self.config_manager.cover_recall_enabled:
@@ -271,8 +304,16 @@ class JMCosmosPlugin(Star):
                         else:
                             yield event.chain_result(cover_chain.chain)
                     else:
-                        yield event.plain_result(
-                            MessageFormatter.format_album_info(detail)
+                        yield event.chain_result(
+                            maybe_wrap_forward(
+                                event,
+                                [
+                                    Comp.Plain(
+                                        MessageFormatter.format_album_info(detail)
+                                    )
+                                ],
+                                self.config_manager,
+                            ).chain
                         )
 
             # 执行下载
@@ -291,11 +332,12 @@ class JMCosmosPlugin(Star):
             # 下载成功，配额已在预留阶段计入（管理员不计）
             download_succeeded = True
 
-            # 生成文件名
+            # 生成文件名：名称_jm号
             output_name = generate_album_filename(
                 album_id=album_id,
                 password=self.config_manager.pack_password,
                 show_password=self.config_manager.filename_show_password,
+                title=result.title,
             )
 
             # 打包文件
@@ -309,46 +351,9 @@ class JMCosmosPlugin(Star):
                 output_name=output_name,
             )
 
-            result_msg = MessageFormatter.format_download_result(result, pack_result)
-
-            if (
-                pack_result.success
-                and pack_result.output_path
-                and pack_result.format != "none"
-            ):
-                # 构建文件路径 - 调试输出
-                file_path_str = str(pack_result.output_path)
-                logger.info(f"准备发送文件: {file_path_str}")
-
-                # 构建消息链
-                from astrbot.api.event import MessageChain
-
-                file_chain = MessageChain(
-                    [
-                        Comp.Plain(result_msg),
-                        Comp.File(
-                            name=pack_result.output_path.name,
-                            file=file_path_str,
-                        ),
-                    ]
-                )
-
-                # 根据配置决定是否使用自动撤回
-                if self.config_manager.auto_recall_enabled:
-                    await send_with_recall(
-                        event,
-                        file_chain,
-                        self.config_manager.auto_recall_delay,
-                    )
-                else:
-                    yield event.chain_result(file_chain.chain)
-
-                # 自动清理
-                if self.config_manager.auto_delete_after_send:
-                    JMPacker.cleanup(result.save_path)
-                    JMPacker.cleanup(pack_result.output_path)
-            else:
-                yield event.plain_result(result_msg)
+            # 统一发送（提示消息/文件、自动撤回与清理）
+            async for msg in self._emit_packed_file(event, result, pack_result):
+                yield msg
 
         except Exception as e:
             logger.error(f"下载本子失败: {e}")
@@ -408,10 +413,6 @@ class JMCosmosPlugin(Star):
 
         download_succeeded = False
         try:
-            yield event.plain_result(
-                f"⏳ 正在获取本子 {album_id} 的第 {chapter_idx} 章节信息..."
-            )
-
             # 获取章节的真正 photo_id
             chapter_info = await self.browser.get_photo_id_by_index(
                 album_id, chapter_idx
@@ -424,12 +425,6 @@ class JMCosmosPlugin(Star):
                 return
 
             photo_id, photo_title, total_chapters = chapter_info
-
-            yield event.plain_result(
-                f"📖 找到章节: {photo_title}\n"
-                f"📚 章节: {chapter_idx}/{total_chapters}\n"
-                f"⏳ 开始下载..."
-            )
 
             # 使用真正的 photo_id 下载
             result = await self.download_manager.download_photo(
@@ -447,12 +442,13 @@ class JMCosmosPlugin(Star):
             # 下载成功，配额已在预留阶段计入（管理员不计）
             download_succeeded = True
 
-            # 生成文件名（带章节号）
+            # 生成文件名：名称_jm号_ChN
             output_name = generate_album_filename(
                 album_id=album_id,
                 password=self.config_manager.pack_password,
                 chapter_idx=chapter_idx,
                 show_password=self.config_manager.filename_show_password,
+                title=result.title,
             )
 
             # 打包
@@ -466,44 +462,9 @@ class JMCosmosPlugin(Star):
                 output_name=output_name,
             )
 
-            result_msg = MessageFormatter.format_download_result(result, pack_result)
-
-            if (
-                pack_result.success
-                and pack_result.output_path
-                and pack_result.format != "none"
-            ):
-                file_path_str = str(pack_result.output_path)
-                logger.info(f"准备发送章节文件: {file_path_str}")
-
-                # 构建消息链
-                from astrbot.api.event import MessageChain
-
-                file_chain = MessageChain(
-                    [
-                        Comp.Plain(result_msg),
-                        Comp.File(
-                            name=pack_result.output_path.name,
-                            file=file_path_str,
-                        ),
-                    ]
-                )
-
-                # 根据配置决定是否使用自动撤回
-                if self.config_manager.auto_recall_enabled:
-                    await send_with_recall(
-                        event,
-                        file_chain,
-                        self.config_manager.auto_recall_delay,
-                    )
-                else:
-                    yield event.chain_result(file_chain.chain)
-
-                if self.config_manager.auto_delete_after_send:
-                    JMPacker.cleanup(result.save_path)
-                    JMPacker.cleanup(pack_result.output_path)
-            else:
-                yield event.plain_result(result_msg)
+            # 统一发送（提示消息/文件、自动撤回与清理）
+            async for msg in self._emit_packed_file(event, result, pack_result):
+                yield msg
 
         except Exception as e:
             logger.error(f"下载章节失败: {e}")
@@ -639,6 +600,9 @@ class JMCosmosPlugin(Star):
                             Comp.Plain(MessageFormatter.format_album_info(detail)),
                         ]
                     )
+                    cover_chain = maybe_wrap_forward(
+                        event, cover_chain, self.config_manager
+                    )
 
                     # 根据配置决定是否对封面消息自动撤回
                     if self.config_manager.cover_recall_enabled:
@@ -650,9 +614,21 @@ class JMCosmosPlugin(Star):
                     else:
                         yield event.chain_result(cover_chain.chain)
                 else:
-                    yield event.plain_result(MessageFormatter.format_album_info(detail))
+                    yield event.chain_result(
+                        maybe_wrap_forward(
+                            event,
+                            [Comp.Plain(MessageFormatter.format_album_info(detail))],
+                            self.config_manager,
+                        ).chain
+                    )
             else:
-                yield event.plain_result(MessageFormatter.format_album_info(detail))
+                yield event.chain_result(
+                    maybe_wrap_forward(
+                        event,
+                        [Comp.Plain(MessageFormatter.format_album_info(detail))],
+                        self.config_manager,
+                    ).chain
+                )
 
         except Exception as e:
             logger.error(f"获取详情失败: {e}")
@@ -1173,8 +1149,6 @@ class JMCosmosPlugin(Star):
 
         download_succeeded = False
         try:
-            yield event.plain_result(f"⏳ 正在检查本子 {album_id} 的更新...")
-
             detail = await self.browser.get_album_detail(album_id)
             if not detail:
                 yield event.plain_result(MessageFormatter.format_error("not_found"))
@@ -1189,7 +1163,6 @@ class JMCosmosPlugin(Star):
 
             new_chapters = current - skip if skip else current
             scope = f"新增 {new_chapters} 章" if skip else "全部章节"
-            yield event.plain_result(f"📥 开始下载{scope}...")
 
             result = await self.download_manager.download_album(
                 album_id, self._make_progress_callback(event), skip
@@ -1210,6 +1183,7 @@ class JMCosmosPlugin(Star):
                 album_id=album_id,
                 password=self.config_manager.pack_password,
                 show_password=self.config_manager.filename_show_password,
+                title=result.title,
             )
             packer = JMPacker(
                 pack_format=self.config_manager.pack_format,
@@ -1235,26 +1209,27 @@ class JMCosmosPlugin(Star):
                 self._refund_quota(event, quota_reserved)
 
     async def _emit_packed_file(self, event: AstrMessageEvent, result, pack_result):
-        """统一处理打包文件的发送（含自动撤回与清理），供下载类命令复用"""
-        result_msg = MessageFormatter.format_download_result(result, pack_result)
+        """统一处理打包文件的发送（含自动撤回与清理）。
+
+        - 下载完成提示消息已取消，仅发送打包文件本身；
+        - 文件不参与合并转发，直接作为独立文件消息发送；
+        - auto_recall_enabled 控制文件消息的延时撤回。
+        """
+        from astrbot.api.event import MessageChain
 
         if (
             pack_result.success
             and pack_result.output_path
             and pack_result.format != "none"
         ):
-            from astrbot.api.event import MessageChain
-
             file_chain = MessageChain(
                 [
-                    Comp.Plain(result_msg),
                     Comp.File(
                         name=pack_result.output_path.name,
                         file=str(pack_result.output_path),
-                    ),
+                    )
                 ]
             )
-
             if self.config_manager.auto_recall_enabled:
                 await send_with_recall(
                     event, file_chain, self.config_manager.auto_recall_delay
@@ -1265,8 +1240,73 @@ class JMCosmosPlugin(Star):
             if self.config_manager.auto_delete_after_send:
                 JMPacker.cleanup(result.save_path)
                 JMPacker.cleanup(pack_result.output_path)
-        else:
-            yield event.plain_result(result_msg)
+
+    # ==================== 定时排行榜推送 ====================
+
+    @filter.command("jmrankpush")
+    async def ranking_push_test_command(
+        self, event: AstrMessageEvent, ranking_type: str = None
+    ):
+        """
+        手动触发一次排行榜推送到当前会话（用于测试，无需等到20点）。
+
+        用法: /jmrankpush [day/week/month]
+        - 不写参数默认为 day
+        - 走与定时推送完全相同的取数/格式化/发送链路
+        - 不写去重标记，不影响真正的定时推送计划
+        """
+        has_perm, error_msg = self._check_permission(event)
+        if not has_perm:
+            yield event.plain_result(error_msg)
+            return
+
+        kind = str(ranking_type or "day").strip().lower()
+        if kind not in ("day", "week", "month"):
+            yield event.plain_result(
+                "❌ 无效榜单类型\n"
+                "用法: /jmrankpush [day/week/month]\n"
+                "示例: /jmrankpush week"
+            )
+            return
+
+        if not JMBrowser.is_available():
+            yield event.plain_result(
+                MessageFormatter.format_error("network", "排行榜功能依赖未就绪")
+            )
+            return
+
+        type_name = {"day": "日", "week": "周", "month": "月"}[kind]
+        yield event.plain_result(f"📢 正在手动推送{type_name}排行榜到本会话...")
+        try:
+            sent = await self.ranking_push.push_manually(
+                kind, event.unified_msg_origin
+            )
+        except Exception as e:
+            logger.error(f"手动推送排行榜失败: {e}")
+            etype, emsg = classify_exception(e)
+            yield event.plain_result(MessageFormatter.format_error(etype, emsg))
+            return
+
+        if not sent:
+            yield event.plain_result(
+                f"⚠️ {type_name}排行榜暂无数据或发送失败，请查看日志"
+            )
+
+    async def _get_ranking_for_push(
+        self, ranking_type: str, page: int, category: str
+    ) -> list[dict]:
+        """按榜单类型获取数据，作为定时推送管理器的回调"""
+        if ranking_type == "day":
+            return await self.browser.get_day_ranking(page, category)
+        if ranking_type == "week":
+            return await self.browser.get_week_ranking(page, category)
+        return await self.browser.get_month_ranking(page, category)
+
+    async def _send_push_text(self, umo: str, text: str) -> None:
+        """向指定会话主动推送纯文本消息，与订阅通知共用发送方式"""
+        from astrbot.api.event import MessageChain
+
+        await self.context.send_message(umo, MessageChain([Comp.Plain(text)]))
 
     # ==================== 订阅后台检查 ====================
 
@@ -1333,6 +1373,16 @@ class JMCosmosPlugin(Star):
 
     async def terminate(self) -> None:
         """插件卸载时取消后台任务"""
+        ranking_task = getattr(self, "_ranking_push_task", None)
+        if ranking_task is not None and not ranking_task.done():
+            ranking_task.cancel()
+            try:
+                await ranking_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
         task = getattr(self, "_subscription_task", None)
         if task is not None and not task.done():
             task.cancel()
