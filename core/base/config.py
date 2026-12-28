@@ -289,12 +289,22 @@ class JMConfigManager:
         # 添加代理配置
         # 修复 #43: Docker 环境下需要显式禁用代理，否则 jmcomic 会使用默认的系统代理
         if self.use_proxy and self.proxy_url:
-            option_dict["client"]["postman"] = {
-                "meta_data": {"proxies": self.proxy_url}
-            }
+            proxies = self.proxy_url
         else:
             # 显式禁用代理，覆盖 jmcomic 的默认系统代理设置
-            option_dict["client"]["postman"] = {"meta_data": {"proxies": {}}}
+            proxies = {}
+        postman_conf: dict[str, Any] = {"meta_data": {"proxies": proxies}}
+        # 连接复用：jmcomic 默认 postman 类型是 curl_cffi，每次请求新建连接、
+        # 反复做 TLS 握手；多图下载时改用 curl_cffi_session 复用连接可明显提速。
+        # 旧版 jmcomic 可能没有该类型，没有则保持默认实现。
+        try:
+            from jmcomic.common import Postmans
+
+            if "curl_cffi_session" in Postmans.impl_clazz_dict:
+                postman_conf["type"] = "curl_cffi_session"
+        except Exception:
+            pass
+        option_dict["client"]["postman"] = postman_conf
 
         # 使用字典构建 JmOption
         self._option = jmcomic.JmModuleConfig.option_class().construct(option_dict)
