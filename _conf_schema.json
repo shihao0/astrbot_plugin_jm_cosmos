@@ -59,8 +59,8 @@
   "max_concurrent_images": {
     "type": "int",
     "description": "最大并发图片数",
-    "hint": "每个章节同时下载的图片数量，建议5-10",
-    "default": 5
+    "hint": "每个章节同时下载的图片数量，建议10-20；过高可能触发站点限流",
+    "default": 10
   },
   "pack_format": {
     "type": "string",
