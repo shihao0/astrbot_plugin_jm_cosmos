@@ -1458,14 +1458,16 @@ class JMCosmosPlugin(Star):
                                 self.config_manager.auto_recall_delay,
                             )
                         else:
-                            yield event.chain_result(cover_chain.chain)
+                            # LLM 工具路径下 AstrBot 会在 yield 返回后才发送消息，
+                            # 这里必须同步发送，确保封面/合并消息先于打包文件。
+                            await event.send(cover_chain)
                     else:
-                        yield event.chain_result(
+                        await event.send(
                             maybe_wrap_forward(
                                 event,
                                 [Comp.Plain(MessageFormatter.format_album_info(detail))],
                                 self.config_manager,
-                            ).chain
+                            )
                         )
 
             if idx > 0:
